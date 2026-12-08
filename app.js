@@ -54,11 +54,22 @@
   let wakeLock = null;
   async function keepAwake() { try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {} }
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && currentRole !== "home") keepAwake(); });
-  const peerOpts = () => {
-    const o = Object.assign({ debug: 1 }, CFG.peerServer || {});
-    if (CFG.extraIce?.length) o.config = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, ...CFG.extraIce] };
-    return o;
-  };
+  // ICE servers for camera video. TURN (relay) lets phones on different networks / mobile data reach each other.
+  let iceCache = null;
+  async function getIce() {
+    if (iceCache && Date.now() - iceCache.at < 3600000) return iceCache.list;
+    let list = [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun.cloudflare.com:3478" }, ...(CFG.extraIce || [])];
+    if (CFG.turnCredentialsUrl) {
+      try { const r = await fetch(CFG.turnCredentialsUrl); if (r.ok) list = list.concat(await r.json()); } catch (e) { console.warn("turn", e); }
+    }
+    iceCache = { at: Date.now(), list };
+    return list;
+  }
+  const peerOpts = ice => Object.assign({ debug: 1, config: { iceServers: ice } }, CFG.peerServer || {});
+  // Room channel (Supabase Realtime): presence, scores, kicks. Works through any network.
+  function roomChannel(code) {
+    return sb.channel("mdh-room-" + code, { config: { broadcast: { self: false }, presence: { key: deviceId } } });
+  }
   async function getCam(facing, wantAudio) {
     const video = { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
     try { return await navigator.mediaDevices.getUserMedia({ video, audio: wantAudio }); }
@@ -106,7 +117,8 @@
     let code = LS.get("mdh_room_code") || newCode();
     let state = LS.get("mdh_match_state") || MDHScore.newMatch();
     const sources = new Map(); // id -> {video, label, stream}
-    const conns = new Map();   // peerId -> {conn, role, name, device, since, deviceId}
+    const presence = new Map(); // deviceId -> {role, name, device, since}
+    const calls = new Map();    // deviceId -> PeerJS media call
     let mainId = "local", pipId = null;
     const msg = t => ($("#studioMsg").textContent = t);
 
@@ -250,7 +262,7 @@
     document.addEventListener("visibilitychange", () => { if (document.hidden && isLive) navigator.vibrate?.(300); });
 
     // ---------- scoring ----------
-    const broadcast = () => { const lite = { ...state, history: [] }; for (const c of conns.values()) if (c.conn.open) c.conn.send({ t: "state", state: lite }); };
+    const broadcast = () => { rt?.send({ type: "broadcast", event: "state", payload: { state: { ...state, history: [] } } }); };
     function act(a) { state = MDHScore.apply(state, a); LS.set("mdh_match_state", state); scorerUI.render(); broadcast(); }
     $("#studioScorer").innerHTML = "<div></div>";
     const scorerUI = MDHScore.mountScorer($("#studioScorer").firstChild, () => state, act);
@@ -261,40 +273,47 @@
     }
     $("#btnScorePanel").onclick = () => { $("#studioScorer").hidden = !$("#studioScorer").hidden; scorerUI.render(); };
 
-    // ---------- peer (room) ----------
-    let peer;
+    // ---------- room ----------
+    let peer, rt = null, rtCode = null;
+    const ice = await getIce();
+    function openRealtime() {
+      if (!sb || rtCode === code) return;
+      if (rt) sb.removeChannel(rt);
+      rtCode = code; rt = roomChannel(code);
+      rt.on("broadcast", { event: "act" }, ({ payload }) => { const p = presence.get(payload?.from); if (p?.role === "scorer" && payload.a) act(payload.a); })
+        .on("broadcast", { event: "hello" }, () => broadcast())
+        .on("presence", { event: "sync" }, () => {
+          presence.clear(); const st = rt.presenceState();
+          for (const k in st) if (k !== deviceId && st[k][0]) presence.set(k, st[k][0]);
+          for (const id of [...calls.keys()]) if (!presence.has(id)) { calls.get(id)?.close(); calls.delete(id); removeSource(id); }
+          updDev();
+        })
+        .on("presence", { event: "join" }, ({ key, newPresences }) => { const m = newPresences?.[0]; if (key !== deviceId && m) msg(`${m.name} joined as ${m.role}.`); })
+        .on("presence", { event: "leave" }, ({ key, leftPresences }) => { const m = leftPresences?.[0]; if (key !== deviceId && m) msg(`${m.name} left.`); })
+        .subscribe(async st => {
+          if (st === "SUBSCRIBED") { await rt.track({ role: "studio", name: devName(), device: deviceInfo(), since: Date.now() }); broadcast(); }
+          if (st === "CHANNEL_ERROR" || st === "TIMED_OUT") msg("Room network problem — retrying…");
+        });
+    }
     function openRoom() {
-      peer = new Peer(PEER_PREFIX + code, peerOpts());
-      peer.on("open", () => { currentRoom = code; LS.set("mdh_room_code", code); msg(`${platStatus()} · Room ${code} (Invite adds phones — optional).`); ping("room_open", { code }); });
+      peer = new Peer(PEER_PREFIX + code, peerOpts(ice));
+      peer.on("open", () => { currentRoom = code; LS.set("mdh_room_code", code); openRealtime(); msg(`${platStatus()} · Room ${code} (Invite adds phones — optional).`); ping("room_open", { code }); });
       peer.on("error", e => {
         if (e.type === "unavailable-id") { code = newCode(); peer.destroy(); openRoom(); return; }
-        msg("Connection: " + e.type);
+        if (e.type !== "peer-unavailable") msg("Camera link: " + e.type);
       });
-      peer.on("disconnected", () => { msg("Reconnecting to room server…"); setTimeout(() => { try { peer.reconnect(); } catch {} }, 2000); });
-      peer.on("connection", conn => {
-        conn.on("data", d => onData(conn, d));
-        conn.on("close", () => { const c = conns.get(conn.peer); conns.delete(conn.peer); removeSource(conn.peer); updDev(); if (c) msg(`${c.name} left.`); });
-      });
+      peer.on("disconnected", () => { setTimeout(() => { try { peer.reconnect(); } catch {} }, 2000); });
       peer.on("call", call => {
+        const id = call.metadata?.deviceId || call.peer, name = call.metadata?.name || "Camera";
+        calls.get(id)?.close(); calls.set(id, call);
         call.answer();
-        call.on("stream", s => { const c = conns.get(call.peer); addSource(call.peer, s, c?.name || "Camera"); });
-        call.on("close", () => removeSource(call.peer));
-        const c = conns.get(call.peer); if (c) c.call = call;
+        call.on("stream", st => addSource(id, st, name));
+        call.on("close", () => { if (calls.get(id) === call) { calls.delete(id); removeSource(id); } });
+        call.peerConnection?.addEventListener("connectionstatechange", () => { if (call.peerConnection.connectionState === "failed") { msg(`${name}: video could not get through the network.`); } });
       });
-    }
-    function onData(conn, d) {
-      if (!d || typeof d !== "object") return;
-      if (d.t === "hello") {
-        conns.set(conn.peer, { conn, role: d.role, name: d.name, device: d.device, deviceId: d.deviceId, since: Date.now() });
-        conn.send({ t: "state", state: { ...state, history: [] } });
-        msg(`${d.name} joined as ${d.role}.`); updDev();
-        const s = sources.get(conn.peer); if (s) { s.label = d.name; renderChips(); }
-      } else if (["score", "undo", "setup", "rename", "next"].includes(d.t)) {
-        const c = conns.get(conn.peer); if (c && c.role === "scorer") act(d);
-      }
     }
     openRoom();
-    function updDev() { $("#devCount").textContent = conns.size; }
+    function updDev() { $("#devCount").textContent = presence.size; }
 
     // ---------- invite ----------
     $("#btnInvite").onclick = () => {
@@ -319,13 +338,16 @@
 
     // ---------- devices ----------
     $("#btnDevices").onclick = () => {
-      const rows = [...conns.entries()].map(([id, c]) => `<div class="dev"><div><b>${esc(c.name)}</b> — ${esc(c.role)}<small>${esc(c.device?.model || "")} · ${esc(c.device?.screen || "")} · joined ${new Date(c.since).toLocaleTimeString()}</small></div><button type="button" class="red" data-k="${esc(id)}">Remove</button></div>`).join("") || `<p class="note">No other phones yet. Tap Invite.</p>`;
+      const rows = [...presence.entries()].map(([id, c]) => {
+        const vid = c.role === "camera" ? (sources.has(id) ? " · video ✓" : " · video connecting…") : "";
+        return `<div class="dev"><div><b>${esc(c.name)}</b> — ${esc(c.role)}${vid}<small>${esc(c.device?.model || "")} · ${esc(c.device?.screen || "")} · joined ${new Date(c.since).toLocaleTimeString()}</small></div><button type="button" class="red" data-k="${esc(id)}">Remove</button></div>`;
+      }).join("") || `<p class="note">No other phones yet. Tap Invite.</p>`;
       const body = dialog(`<h3>Connected phones</h3><div class="dev"><div><b>${esc(devName())}</b> — studio (this phone)</div></div>${rows}<div class="btns"><button value="x">Close</button></div>`);
       body.querySelectorAll("[data-k]").forEach(b => b.onclick = () => {
-        const c = conns.get(b.dataset.k); if (!c) return;
-        try { c.conn.send({ t: "kick" }); } catch {}
-        setTimeout(() => { c.conn.close(); c.call?.close(); }, 300);
-        ping("kick", { name: c.name, deviceId: c.deviceId });
+        const id = b.dataset.k, c = presence.get(id);
+        rt?.send({ type: "broadcast", event: "kick", payload: { deviceId: id } });
+        calls.get(id)?.close(); calls.delete(id); removeSource(id);
+        ping("kick", { name: c?.name, deviceId: id });
         b.closest(".dev").remove();
       });
     };
@@ -342,6 +364,8 @@
         <button type="button" class="gold big" id="rsChan">1 · Connect YouTube / Facebook / TikTok</button>
         <button type="button" class="big" id="rsWhip">2 · Get my Restream WHIP link</button>
         <p class="note">In Restream: open your stream setup → <b>WHIP</b> tab → copy the Stream URL.</p>
+        <button type="button" class="big" id="rsPick">🎚 Choose where to go live (one or many)</button>
+        <p class="note">On that Restream page each connected platform has an <b>ON/OFF</b> switch — turn on only Facebook, only YouTube, only TikTok, or any mix (also Instagram, X, LinkedIn, Twitch, Kick…). Go Live follows those switches.</p>
         <label class="fld">3 · Paste the WHIP link<div style="display:flex;gap:6px"><input name="whip" type="password" value="${esc(settings.whip)}" placeholder="https://…"><button type="button" id="pasteW" style="margin-top:6px">Paste</button></div></label>
         <details><summary class="note">Advanced: another WHIP server</summary>
           <label class="fld">Label<input name="whipLabel" value="${esc(settings.whipLabel || "")}" placeholder="Restream"></label>
@@ -359,6 +383,7 @@
       });
       body.querySelector("#rsChan").onclick = () => window.open(RESTREAM_CHANNELS, "_blank");
       body.querySelector("#rsWhip").onclick = () => window.open(RESTREAM_HOME, "_blank");
+      body.querySelector("#rsPick").onclick = () => window.open(RESTREAM_HOME, "_blank");
       body.querySelector("#pasteW").onclick = async () => { try { body.querySelector("[name=whip]").value = (await navigator.clipboard.readText()).trim(); } catch { alert("Long-press the box and choose Paste."); } };
     }
 
@@ -446,36 +471,37 @@
       recorder.start(1000); $("#recBadge").hidden = false; $("#btnRec").textContent = "Stop rec";
     };
 
-    window.__mdhStudio = { get state() { return state; }, sources, conns, get code() { return code; }, draw };
+    window.__mdhStudio = { get state() { return state; }, sources, presence, get code() { return code; }, draw };
   }
 
   // =====================================================================
   // JOINING PHONES (camera / scorer)
   // =====================================================================
-  function joinRoom(role, code, handlers) {
-    let peer, conn, closed = false, kicked = false;
-    const status = handlers.status;
-    function connect() {
-      if (closed) return;
-      peer = new Peer(peerOpts());
-      peer.on("open", () => {
-        conn = peer.connect(PEER_PREFIX + code, { reliable: true, metadata: { role } });
-        conn.on("open", () => {
-          conn.send({ t: "hello", role, name: devName(), deviceId, device: deviceInfo() });
-          status(`Connected to room ${code}`); handlers.open?.(peer, conn);
-        });
-        conn.on("data", d => {
-          if (d?.t === "kick") { kicked = true; closed = true; status("Removed by the Studio."); handlers.kicked?.(); peer.destroy(); return; }
-          handlers.data?.(d);
-        });
-        conn.on("close", () => { if (!closed) { status("Lost Studio — retrying…"); retry(); } });
+  function joinRoom(role, code, h) {
+    if (!sb) throw new Error("Room service not configured");
+    let studioHere = false, closed = false;
+    const ch = roomChannel(code);
+    const status = () => { if (!closed) h.status(studioHere ? `Connected to room ${code}` : `Waiting for Studio ${code}… (is it open?)`); };
+    ch.on("broadcast", { event: "state" }, ({ payload }) => h.state?.(payload?.state))
+      .on("broadcast", { event: "kick" }, ({ payload }) => {
+        if (payload?.deviceId !== deviceId) return;
+        closed = true; h.status("Removed by the Studio."); h.kicked?.(); sb.removeChannel(ch);
+      })
+      .on("presence", { event: "sync" }, () => {
+        const st = ch.presenceState();
+        const has = Object.values(st).some(a => a.some(m => m.role === "studio"));
+        if (has !== studioHere) { studioHere = has; h.studio?.(has); }
+        status();
+      })
+      .subscribe(async st => {
+        if (st === "SUBSCRIBED") { await ch.track({ role, name: devName(), device: deviceInfo(), since: Date.now() }); ch.send({ type: "broadcast", event: "hello", payload: {} }); status(); }
+        else if (st === "CHANNEL_ERROR" || st === "TIMED_OUT") h.status("Network problem — retrying…");
       });
-      peer.on("error", e => { status(e.type === "peer-unavailable" ? `Room ${code} not found — is the Studio open? Retrying…` : "Error: " + e.type); retry(); });
-    }
-    let t = null;
-    function retry() { if (closed || t) return; t = setTimeout(() => { t = null; try { peer?.destroy(); } catch {} connect(); }, 3000); }
-    connect();
-    return { leave() { closed = true; try { peer?.destroy(); } catch {} }, get conn() { return conn; }, get peer() { return peer; } };
+    return {
+      send(a) { if (!studioHere) return false; ch.send({ type: "broadcast", event: "act", payload: { from: deviceId, a } }); return true; },
+      leave() { closed = true; sb.removeChannel(ch); },
+      get studioHere() { return studioHere; }
+    };
   }
 
   async function startCamera() {
@@ -486,12 +512,43 @@
     let facing = "environment";
     let stream = await getCam(facing, false);
     $("#camVid").srcObject = stream;
-    let call = null;
+    let roomText = "Joining…", vidText = "", stopped = false;
+    const paint = () => ($("#camStatus").textContent = roomText + (vidText ? " · " + vidText : ""));
+    const ice = await getIce();
+    let peer = null, call = null, watchdog = null;
+    function startPeer() {
+      peer = new Peer(peerOpts(ice));
+      peer.on("open", () => placeCall());
+      peer.on("error", e => { if (e.type === "peer-unavailable") { vidText = "Studio camera link not ready…"; paint(); } setTimeout(placeCall, 4000); });
+      peer.on("disconnected", () => { try { peer.reconnect(); } catch {} });
+    }
+    function placeCall() {
+      if (stopped || !peer?.open || !room.studioHere) return;
+      if (call && call.peerConnection?.connectionState === "connected") return;
+      try { call?.close(); } catch {}
+      vidText = "sending video…"; paint();
+      call = peer.call(PEER_PREFIX + code, stream, { metadata: { name: devName(), deviceId } });
+      const pc = call.peerConnection;
+      pc?.addEventListener("connectionstatechange", () => {
+        const st = pc.connectionState;
+        if (st === "connected") { vidText = "video on Studio ✓"; clearTimeout(watchdog); }
+        if (st === "failed" || st === "disconnected") { vidText = "video lost — retrying…"; setTimeout(placeCall, 3000); }
+        paint();
+      });
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (pc?.connectionState !== "connected") {
+          vidText = "video can't get through this network — put both phones on the same Wi-Fi / hotspot";
+          paint(); setTimeout(placeCall, 8000);
+        }
+      }, 20000);
+    }
     const room = joinRoom("camera", code, {
-      status: t => ($("#camStatus").textContent = t),
-      open: (peer) => { call = peer.call(PEER_PREFIX + code, stream, { metadata: { name: devName() } }); },
-      kicked: () => stream.getTracks().forEach(t => t.stop())
+      status: t => { roomText = t; paint(); },
+      studio: here => { if (here) setTimeout(placeCall, 800); else { vidText = ""; paint(); } },
+      kicked: () => { stopped = true; try { call?.close(); peer?.destroy(); } catch {} stream.getTracks().forEach(t => t.stop()); }
     });
+    startPeer();
     $("#camFlip").onclick = async () => {
       facing = facing === "environment" ? "user" : "environment";
       const ns = await getCam(facing, false);
@@ -500,7 +557,7 @@
       if (sender) await sender.replaceTrack(nt);
       stream.getTracks().forEach(t => t.stop()); stream = ns; $("#camVid").srcObject = ns;
     };
-    $("#camLeave").onclick = () => { room.leave(); stream.getTracks().forEach(t => t.stop()); location.href = location.pathname; };
+    $("#camLeave").onclick = () => { stopped = true; room.leave(); try { peer?.destroy(); } catch {} stream.getTracks().forEach(t => t.stop()); location.href = location.pathname; };
   }
 
   async function startScorer() {
@@ -511,9 +568,9 @@
     let state = null;
     const room = joinRoom("scorer", code, {
       status: t => ($("#scStatus").textContent = t),
-      data: d => { if (d.t === "state") { state = d.state; ui.render(); } }
+      state: st => { if (st) { state = st; ui.render(); } }
     });
-    const ui = MDHScore.mountScorer($("#scorerPanel"), () => state, a => { if (room.conn?.open) room.conn.send(a); else alert("Not connected to the Studio yet."); });
+    const ui = MDHScore.mountScorer($("#scorerPanel"), () => state, a => { if (!room.send(a)) alert("The Studio phone isn't connected yet."); });
     $("#scLeave").onclick = () => { room.leave(); location.href = location.pathname; };
   }
 })();
