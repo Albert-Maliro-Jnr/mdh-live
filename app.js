@@ -43,7 +43,7 @@
   async function guard(event, detail) {
     const r = await ping(event, detail);
     if (r && (r.blocked || r.enabled === false)) {
-      document.body.innerHTML = `<div style="padding:40px;text-align:center"><img src="${CFG.logo}" style="width:70%"><h2>Access paused</h2><p style="color:#999">${esc(r.message || "This phone has been disabled by Malawi Darts Hub. Contact the Hub admin.")}</p></div>`;
+      document.body.innerHTML = `<div style="padding:40px;text-align:center"><img src="${CFG.logo}" style="width:70%"><h2>Access paused</h2><p style="color:#999">${esc(r.message || "This phone has been disabled by Malawi Darts Hub. Contact Malawi Darts Hub.")}</p></div>`;
       throw new Error("blocked");
     }
   }
@@ -70,7 +70,7 @@
     dlg.onclose = () => onClose && onClose(dlg.returnValue, Object.fromEntries(new FormData(body)));
     return body;
   }
-  const logo = new Image(); logo.src = CFG.logo || "logo.svg";
+  const logo = new Image(); logo.src = CFG.logo || "logo.png";
 
   // ---------- install prompt ----------
   let deferredInstall = null;
@@ -232,14 +232,14 @@
       }
       const p = pipId && sources.get(pipId);
       if (p) {
-        const pw = (W < H ? 0.42 : 0.28) * W, ph = pw * 9 / 16, px = W - pw - 2 * u, py = W < H ? H * 0.12 : H * 0.18;
+        const pw = (W < H ? 0.42 : 0.28) * W, ph = pw * 9 / 16, px = W - pw - 2 * u, py = W < H ? H * 0.16 : H * 0.27;
         ctx.save(); rr(px, py, pw, ph, u); ctx.clip(); drawCover(p.video, px, py, pw, ph); ctx.restore();
         ctx.strokeStyle = "#e4b021"; ctx.lineWidth = 0.35 * u; rr(px, py, pw, ph, u); ctx.stroke();
       }
       if (settings.overlay) drawScore(W, H, u);
       // MDH logo — always on, top-right (not configurable)
       if (logo.complete && logo.naturalWidth) {
-        const lw = (W < H ? 0.34 : 0.2) * W, lh = lw * logo.naturalHeight / logo.naturalWidth;
+        const lh = (W < H ? 0.13 : 0.22) * H, lw = lh * logo.naturalWidth / logo.naturalHeight;
         ctx.globalAlpha = 0.95; ctx.drawImage(logo, W - lw - 1.5 * u, 1.5 * u, lw, lh); ctx.globalAlpha = 1;
       } else { ctx.fillStyle = "#e4b021"; ctx.font = `900 ${2 * u}px system-ui`; ctx.textAlign = "right"; ctx.fillText("MALAWI DARTS HUB", W - 1.5 * u, 3 * u); ctx.textAlign = "left"; }
     }
